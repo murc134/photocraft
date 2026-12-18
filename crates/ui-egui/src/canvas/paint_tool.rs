@@ -242,7 +242,7 @@ fn push_point(app: &mut PhotocraftApp, stroke: &mut PaintStroke, at: [f64; 2]) {
 /// (#11897): at the press of a Brush stroke on the Background's own pixels, Clear (chosen in the
 /// options bar, not a held `~`) is turned off, so the stroke is sent as Normal. A Background whose
 /// pixels are locked refuses the stroke, so Clear stays chosen there.
-fn clear_off_on_background(app: &mut PhotocraftApp, tool: Tool) {
+pub(crate) fn clear_off_on_background(app: &mut PhotocraftApp, tool: Tool) {
     let on_background = app.session.active().is_some_and(|st| {
         st.active_layer.is_some_and(|id| {
             st.doc.is_background(id) && {
@@ -263,6 +263,16 @@ fn clear_off_on_background(app: &mut PhotocraftApp, tool: Tool) {
         && !crate::panels::options_bar::fill::bucket_background_normal(app)
     {
         app.ui.tool_options.bucket_behind = false;
+    }
+    // Outline Fill shares the Paint Bucket's Mode list, so its Behind turns off there the same way. New Layer paints a
+    // new layer above the Background, not the Background itself, so its Behind stays.
+    if tool == Tool::OutlineFill
+        && app.ui.tool_options.outline_fill_behind
+        && on_background
+        && paint_target(app) == json!("pixels")
+        && !app.ui.tool_options.outline_fill_makes_layer()
+    {
+        app.ui.tool_options.outline_fill_behind = false;
     }
 }
 
@@ -768,10 +778,11 @@ impl CanvasTool for PaintTool<'_> {
 
     fn cursor(&self, cx: &ToolContext<'_>) -> Cursor {
         self.scope.with_app(|app| {
-            if app.brush_resize.active() {
-                return Cursor::Painted(PaintedCursor::Hidden);
-            }
             let tool = app.ui.tool;
+            if app.brush_resize.active() {
+                // The Brush shows the plain system arrow beside the size preview (#25363); the other tools keep it hidden.
+                return if tool == Tool::Brush { Cursor::System(CursorIcon::Default) } else { Cursor::Painted(PaintedCursor::Hidden) };
+            }
             // ⌥ on the Mixer Brush loads paint: its sample target, or the crosshair for precise cursors.
             if alt_loads_mixer(tool, cx.mods) && !cx.mods.cmd {
                 return if cx.precise() { Cursor::Painted(PaintedCursor::Crosshair) } else { sample_target() };
@@ -863,3 +874,7 @@ mod brush_escape_keeps_stroke_tests;
 #[cfg(test)]
 #[path = "pencil_auto_erase_chain_end_tests.rs"]
 mod pencil_auto_erase_chain_end_tests;
+
+#[cfg(test)]
+#[path = "brush_resize_drag_cursor_tests.rs"]
+mod brush_resize_drag_cursor_tests;

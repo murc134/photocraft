@@ -167,6 +167,23 @@ fn hidden_system_picker_can_keep_waiting_and_accept_a_native_answer() {
 }
 
 #[test]
+#[cfg(not(target_arch = "wasm32"))]
+fn a_new_pick_skips_a_native_picker_still_open_behind_the_window() {
+    use craft::host::Files;
+    let (mut app, files, _written) = app();
+    app.services.file_panels.get_or_insert_with(|| craft::dialogs::service::FileService::new(craft::host::Wake::none()).1);
+    app.ask_folder(|_, _| Ok(json!({}))).unwrap();
+    assert!(!last_request(&files).fallback, "nothing is pending, so the native picker is used");
+    let first = app.file_dialog.take().unwrap().id;
+    files.forget(first);
+
+    // A native picker the app forgot but the service still shows.
+    files.pick(PickRequest::open("forgotten"));
+    app.ask_folder(|_, _| Ok(json!({}))).unwrap();
+    assert!(last_request(&files).fallback, "the new pick goes to the in-app picker instead of queueing behind the hidden one");
+}
+
+#[test]
 fn pdn_save_requests_a_native_copy_without_overwriting_the_source() {
     let (mut app, files, written) = app();
     let st = app.session.active_mut().unwrap();
@@ -1625,21 +1642,45 @@ fn parameterized_import_without_a_path_keeps_the_scripted_csv_picker() {
 
 #[test]
 fn import_variable_data_sets_menu_alerts_on_a_bad_file() {
-    let (mut app, files, _) = app();
-    let ctx = egui::Context::default();
-    let layer = app.session.active().unwrap().doc.layers[0].id.0;
-    app.run("image.variables.define", json!({"defs": [{"name": "headline", "layer": layer, "type": "textReplacement"}]})).unwrap();
-    crate::menus::invoke(&mut app, &ctx, "file.import.variableDataSets", json!({"delimiter": ","})).unwrap();
-    answer(&files, Picked::Contents(vec![("sets.csv".into(), b"headline,extra\nHello,x\n".to_vec())]));
-    app.poll_file_dialog();
-    // Refused: nothing imported, and the user gets an alert that says why (#13923).
-    assert!(app.session.active().unwrap().doc.variables.data_sets.is_empty());
-    let ids = crate::dialogs::alerts::alerts(&app);
-    assert_eq!(ids.len(), 1);
-    let dialog = app.framework.dialogs.open_dialogs().into_iter().find(|d| d.id == ids[0]).expect("listed");
-    let message = dialog.fields.expect("alert reports its fields")["message"].as_str().expect("message").to_string();
-    assert!(message.contains("more names than the document has variables"), "{message}");
-    assert_eq!(app.ui.status, message);
+    let cases: &[(&[u8], &str)] = &[
+        (
+            b"Title,Badge,Extra\nHello,true,x\n",
+            "Could not parse the file contents as a data set. There were too many variable names in the first line of the text file.",
+        ),
+        (b"Title\nHello\n", "Could not parse the file contents as a data set. There were not enough variable names in the first line of the text file."),
+        (
+            b"Title;Badge\nHello;true\n",
+            "Could not parse the file contents as a data set. There were not enough variable names in the first line of the text file.",
+        ),
+        (b"title,Badge\nHello,true\n", "Could not parse the file contents as a data set. The name 'title' is not a variable in the current document."),
+        (b"Title,Badge\nHello,true\nWorld\n", "Could not parse the file contents as a data set. Data set 2 was incomplete."),
+        (b"Title,Badge\nHello,\n", "Could not parse the file contents as a data set. Data set 1 was incomplete."),
+        (b"Title,Badge\nHello,true\nWorld,false,extra\n", "Could not parse the file contents as a data set. Too many values were listed for data set 2."),
+    ];
+    for &(bytes, want) in cases {
+        let (mut app, files, _) = app();
+        let ctx = egui::Context::default();
+        let layer = app.session.active().unwrap().doc.layers[0].id.0;
+        app.run(
+            "image.variables.define",
+            json!({"defs": [
+                {"name": "Title", "layer": layer, "type": "textReplacement"},
+                {"name": "Badge", "layer": layer, "type": "visibility"},
+            ]}),
+        )
+        .unwrap();
+        crate::menus::invoke(&mut app, &ctx, "file.import.variableDataSets", json!({"delimiter": ","})).unwrap();
+        answer(&files, Picked::Contents(vec![("sets.csv".into(), bytes.to_vec())]));
+        app.poll_file_dialog();
+        // Refused: nothing imported, and the user gets the measured alert wording (#13923, #21725).
+        assert!(app.session.active().unwrap().doc.variables.data_sets.is_empty());
+        let ids = crate::dialogs::alerts::alerts(&app);
+        assert_eq!(ids.len(), 1);
+        let dialog = app.framework.dialogs.open_dialogs().into_iter().find(|d| d.id == ids[0]).expect("listed");
+        let message = dialog.fields.expect("alert reports its fields")["message"].as_str().expect("message").to_string();
+        assert_eq!(message, want);
+        assert_eq!(app.ui.status, message);
+    }
 }
 
 #[test]
@@ -1649,13 +1690,13 @@ fn import_variable_data_sets_menu_alerts_on_an_empty_file() {
     crate::menus::invoke(&mut app, &ctx, "file.import.variableDataSets", json!({"delimiter": ","})).unwrap();
     answer(&files, Picked::Contents(vec![("sets.csv".into(), b"\n  \n".to_vec())]));
     app.poll_file_dialog();
-    // An empty file is refused like any other that does not fit: an alert, and the prefixed message (#13923).
+    // An empty file keeps its own sentence after the measured prefix (#13923, #21725).
     assert!(app.session.active().unwrap().doc.variables.data_sets.is_empty());
     let ids = crate::dialogs::alerts::alerts(&app);
     assert_eq!(ids.len(), 1);
     let dialog = app.framework.dialogs.open_dialogs().into_iter().find(|d| d.id == ids[0]).expect("listed");
     let message = dialog.fields.expect("alert reports its fields")["message"].as_str().expect("message").to_string();
-    assert!(message.starts_with("This file can't be imported as data sets."), "{message}");
+    assert_eq!(message, "Could not parse the file contents as a data set. The file is empty: it has no first line of variable names.");
     assert_eq!(app.ui.status, message);
 }
 
@@ -1799,7 +1840,7 @@ fn every_open_format_has_its_own_filter() {
     all.sort_unstable();
     assert_eq!(named, all, "the named filters cover All Formats exactly");
     let names: Vec<&str> = types.iter().map(|t| t.name.as_str()).collect();
-    for name in ["Photoshop", "Affinity", "HEIF", "PNG", "JPEG", "TIFF", "Portable Bitmap", "OpenEXR", "Radiance HDR", "Paint.NET"] {
+    for name in ["Photoshop", "Affinity", "HEIF", "PNG", "JPEG", "TIFF", "Portable Bitmap", "OpenEXR", "Radiance HDR", "Paint.NET", "PDF"] {
         assert!(names.contains(&name), "{name}");
     }
     // A command's own list replaces them all.
@@ -1895,8 +1936,8 @@ fn save_as_offers_only_writable_formats_including_ico() {
         let subtype = name.rsplit('.').next().unwrap_or_default();
         assert!(!types.iter().any(|(_, exts)| exts.iter().any(|e| e == subtype)), "{name}: .{subtype} is offered");
     }
-    // File Open lists readable Save As formats in their own type. Export-only formats must
-    // stay absent from both Open filters rather than advertising an unavailable decoder.
+    // File Open lists readable Save As formats in their own type, PDF too (#16398). Export-only
+    // formats must stay absent from both Open filters rather than advertising an unavailable decoder.
     for (name, exts) in filters::SAVE_FILTERS {
         for ext in exts.iter() {
             if photocraft_codecs::from_extension(ext).is_some_and(|format| !format.caps().read) {

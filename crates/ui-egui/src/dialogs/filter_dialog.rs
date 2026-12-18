@@ -29,6 +29,7 @@ use serde_json::{Map, Value, json};
 use crate::PhotocraftApp;
 
 mod artboard_from_layers_preset;
+mod color_labels;
 mod color_settings_presets;
 pub(crate) use artboard_from_layers_preset::reconcile as reconcile_artboard_preset;
 pub(crate) mod rows;
@@ -41,6 +42,8 @@ pub(crate) use rows::{REPLACE_COLOR, installed_choices as installed_profile_choi
 
 const MATCH_COLOR: &str = "image.adjustments.matchColor";
 pub(crate) const SCALE_EFFECTS: &str = "layer.layerStyle.scaleEffects";
+/// The Radius Round Corners' dialog opens at, in px.
+const ROUND_CORNERS_RADIUS: f64 = 10.0;
 const CONVERT_PROFILE: &str = "edit.convertToProfile";
 const CONVERT_DITHER_ENABLED: &str = "__convertDitherEnabled";
 const CONVERT_FLATTEN_ENABLED: &str = "__convertFlattenEnabled";
@@ -48,6 +51,17 @@ const CONVERT_FLATTEN_ENABLED: &str = "__convertFlattenEnabled";
 pub(crate) const MATCH_COLOR_DESTINATION: &str = "__matchColorDestination";
 /// The key of the document id Lens Blur captures at open (see [`validate_lens_blur_document`]).
 const LENS_BLUR_DOCUMENT: &str = "lensBlurDocument";
+
+/// Round Corners' radius is required by the command (no default), so the dialog opens at 10 px: at the
+/// range's 1 px minimum the first preview would show almost no rounding (#9820).
+fn round_corners_default(command: &str, p: &mut Param) {
+    if command == "shape.roundCorners"
+        && p.key == "radius"
+        && let ParamKind::Range { default, .. } = &mut p.kind
+    {
+        *default = ROUND_CORNERS_RADIUS;
+    }
+}
 
 /// The decimals of the Rotate Canvas angle: it keeps hundredths of a degree, so the ruler's
 /// straightening angle reaches the dialog as 33.69 and not 33.7 (#12035).
@@ -269,6 +283,8 @@ pub const PREVIEWED: &[&str] = &[
     "edit.convertToProfile",
     // Previewed from the session's history (`canvas::filter_preview`), at full size (#8230).
     "edit.fade",
+    // Layer › Round Corners… (#9820): the rounded path, rendered at full size like Warp Text.
+    "shape.roundCorners",
 ];
 
 /// Whether the dialog of `command` offers the Preview box and a live preview.
@@ -420,7 +436,12 @@ fn remember_run(app: &mut PhotocraftApp, command: &str, passed: &Value) {
             _ => None,
         };
         if let Some(value) = value {
-            fields.set(param.key.clone(), value);
+            let remembered_key = if command == super::auto_blend_ui::COMMAND && param.key == super::auto_blend_ui::METHOD {
+                super::auto_blend_ui::LAST
+            } else {
+                param.key.as_str()
+            };
+            fields.set(remembered_key.to_owned(), value);
             changed = true;
         }
     }
@@ -441,6 +462,8 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
         assign_profile_defaults(app, &mut listed);
         listed.get("__profiles").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).map(str::to_owned).collect::<Vec<_>>()
     });
+    // Assign Profile opens on the document's own profile (#14233): a profile the menu does not list is added as an entry.
+    let own_profile = (command == "edit.assignProfile").then(|| assign_profile_open(app)).flatten();
     let installed = photocraft_engine::installed_profiles::installed();
     let mut list: Vec<Param> = Param::parse_list(&documents_as_text(spec))
         .into_iter()
@@ -505,6 +528,7 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
                 return scale_effects_row(p);
             }
             p = range_unit(command, p);
+            round_corners_default(command, &mut p);
             if let ParamKind::Choice { options, .. } = &mut p.kind {
                 // The profile menus also list the profiles installed in the system, by description.
                 options.extend(rows::installed_choices(command, &p.key, &installed).into_iter().map(|(path, description)| (path, Label::from(description))));
@@ -513,6 +537,9 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
                     && let Some(allowed) = &allowed
                 {
                     options.retain(|(id, _)| allowed.contains(id));
+                    if let Some(AssignOpen { id, description: Some(description) }) = &own_profile {
+                        options.push((id.clone(), Label::from(description.clone())));
+                    }
                 }
                 // The 32-bit Assign Profile dialog shows the untagged choice, but does not take it.
                 // The same disabled option also refuses saved or control-channel picks without changing the engine.
@@ -538,7 +565,8 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
             if matches!(p.kind, ParamKind::Text { .. }) {
                 p = p.not_remembered();
             }
-            if document_derived(command, &p.key) {
+            // The document's own profile wins over the one last confirmed in another document (#14233).
+            if document_derived(command, &p.key) || (command == "edit.assignProfile" && p.key == "profile" && assign_profile_measured(app)) {
                 p = p.not_remembered();
             }
             // Global Light's Altitude takes whole degrees, as its Angle does (#14980).
@@ -551,6 +579,13 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
             }
             if command == "image.rotation.arbitrary" && p.key == "angle" {
                 p = p.decimals(ARBITRARY_ANGLE_DECIMALS);
+            }
+            if command == "image.adjustments.hdrToning" {
+                p = match p.key.as_str() {
+                    "radius" => p.truncated_range_display(0),
+                    "strength" => p.truncated_range_display(2),
+                    _ => p,
+                };
             }
             if p.key == "seed" && matches!(p.kind, ParamKind::Int { .. }) {
                 p = p.randomize();
@@ -589,6 +624,7 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
         list.insert(0, custom_shape_preview_row(app, crate::menus::targeted_custom_shape_path(app).as_deref()));
     }
     rows::custom_rows(app, command, &mut list);
+    color_labels::translate(command, &mut list);
     if command == CONVERT_PROFILE && convert_profile_option_state(app).is_some() {
         for param in &mut list {
             if param.key == "dither" {
@@ -619,7 +655,7 @@ pub(crate) fn custom_shape_preview_row(app: &PhotocraftApp, spec: Option<&str>) 
     let key = key.finish();
     Param::custom("__shapePreview", Label::Empty, move |ui, _, _| {
         let render = || image.as_ref().clone();
-        Picture::new(tl!("Shape preview"), key, &render).extent(PictureSize::Sample(ThumbSize::Large)).checker(false).show(ui)
+        Picture::new(tl!("Shape preview"), key, render).extent(PictureSize::Sample(ThumbSize::Large)).checker(false).show(ui)
     })
     .beside_next()
     .not_remembered()
@@ -713,6 +749,11 @@ fn command_defaults(app: &PhotocraftApp, command: &str, params: &[Param]) -> Map
     }
     if command == "type.warpText" {
         warp_defaults(app, &mut map);
+    }
+    if command == "edit.assignProfile"
+        && let Some(open) = assign_profile_open(app)
+    {
+        map.insert("profile".into(), json!(open.id));
     }
     // Photoshop's Pattern Name dialog starts from the name the pattern would get anyway.
     if command == "edit.definePattern" {
@@ -872,6 +913,9 @@ fn remember_successful_dialog_options(ctx: &egui::Context, command: &str, result
     }
     if command == super::fade_modes::COMMAND {
         remember_fade_opacity(ctx, &result.fields);
+    }
+    if command == "file.automate.batch" {
+        crate::menus::view_cmds::dialogs::batch_format_confirmed(ctx, &result.fields);
     }
 }
 
@@ -1430,6 +1474,13 @@ pub(crate) fn command_params(command: &str, fields: &DialogFields) -> Value {
         map.insert("centerX".into(), json!(x / 100.0));
         map.insert("centerY".into(), json!(y / 100.0));
     }
+    // A preset picked after Load… replaces the loaded table: its colours and transparent entry are not sent with
+    // the preset, in the preview or at OK (#24019).
+    if command == "image.mode.colorTable"
+        && let Value::Object(params) = crate::color_table_ui::command_params(fields, Value::Object(std::mem::take(&mut map)))
+    {
+        map = params;
+    }
     if command == crate::dialogs::contact_sheet_ui::COMMAND {
         crate::dialogs::contact_sheet_ui::command_params(&mut map);
     }
@@ -1649,6 +1700,65 @@ fn assign_profile_defaults(app: &PhotocraftApp, fields: &mut Map<String, Value>)
         fields.insert("profile".into(), json!("working"));
     }
     fields.insert("__profiles".into(), json!(allowed));
+}
+
+/// What the Assign Profile menu opens on: the choice that is the document's current tag.
+struct AssignOpen {
+    /// The menu entry to select.
+    id: String,
+    /// The entry's label when the menu does not list it yet (a profile only the document carries).
+    description: Option<String>,
+}
+
+/// Whether the active document is one whose opening choice is specified (#14233). Duotone and
+/// 32-bit Gray documents are not: they keep the remembered choice they always opened on.
+fn assign_profile_measured(app: &PhotocraftApp) -> bool {
+    use photocraft_engine::color_cmds::mode_space;
+    app.session.active().is_some_and(|st| {
+        let doc = &st.doc;
+        let gray_32 = mode_space(doc.mode) == craft::cms::ColorSpace::Gray && doc.depth == photocraft_doc::SampleType::F32;
+        doc.mode != photocraft_doc::ColorMode::Duotone && !gray_32
+    })
+}
+
+/// The entry Assign Profile opens on, so OK at once keeps the document's profile (#14233): `none`
+/// for an untagged document, `working` for one tagged with its colour model's working space, else
+/// the listed profile with the same description and colours, else a `document` entry for the
+/// embedded one. `None` for a document whose opening is not specified (see
+/// [`assign_profile_measured`]).
+fn assign_profile_open(app: &PhotocraftApp) -> Option<AssignOpen> {
+    use photocraft_engine::color_cmds::{mode_space, profile_from_bytes};
+    if !assign_profile_measured(app) {
+        return None;
+    }
+    let doc = &app.session.active()?.doc;
+    let space = mode_space(doc.mode);
+    let tagged = doc.icc_profile.as_ref().and_then(|bytes| profile_from_bytes(bytes).ok()).filter(|p| p.color_space == space);
+    let Some(tagged) = tagged else { return Some(AssignOpen { id: "none".into(), description: None }) };
+    // The same description is not enough: two profiles can share one and differ in colours.
+    let working = app.session.color().working(doc.mode);
+    if working.description == tagged.description && working.same_colors(&tagged) {
+        return Some(AssignOpen { id: "working".into(), description: None });
+    }
+    let spec = photocraft_engine::commands::find("edit.assignProfile")?;
+    let builtin = Param::parse_list(spec.params).into_iter().filter(|p| p.key == "profile").flat_map(|p| match p.kind {
+        ParamKind::Choice { options, .. } => options.into_iter().map(|(id, _)| id).collect::<Vec<_>>(),
+        _ => Vec::new(),
+    });
+    let installed = photocraft_engine::installed_profiles::installed().into_iter().filter(|i| i.is_destination() && i.color_space == space).map(|i| i.path);
+    let same = |id: &String| {
+        !matches!(id.as_str(), "none" | "working")
+            && app
+                .session
+                .color()
+                .resolve(id, Some(doc), None)
+                .is_ok_and(|p| p.color_space == space && p.description == tagged.description && p.same_colors(&tagged))
+    };
+    let listed = builtin.chain(installed).find(same);
+    Some(match listed {
+        Some(id) => AssignOpen { id, description: None },
+        None => AssignOpen { id: "document".into(), description: Some(tagged.description.clone()) },
+    })
 }
 
 /// Arbitrary rotation starts at the angle that straightens the ruler line, when there is one.
@@ -2138,9 +2248,16 @@ pub(crate) fn preview_document_for_target(
 ) -> Option<Document> {
     // Warp Text renders the type again from the layer model (font size, position), which a
     // reduced proxy doesn't scale: it runs at full size and the result is reduced (#218).
-    let (run_k, reduce_k) = if command == "type.warpText" { (1, k) } else { (k, 1) };
+    // Round Corners' radius is in document pixels of a path the proxy does not scale, so it runs at full size too.
+    let (run_k, reduce_k) = if command == "type.warpText" || command == "shape.roundCorners" { (1, k) } else { (k, 1) };
     let mut proxy = crate::proxy::proxy_document(doc, run_k);
     let mut p = params.clone();
+    // Round Corners' preview names the layers OK rounds (`layers`, set by the canvas preview).
+    let round_corner_layers: Option<Vec<u64>> = if command == "shape.roundCorners" && p.get("layer").is_none_or(Value::is_null) {
+        p.as_object_mut().and_then(|o| o.remove("layers")).and_then(|v| v.as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()))
+    } else {
+        None
+    };
     if is_smart_edit(command) {
         let layer = match params.get("layer") {
             Some(id) => photocraft_doc::LayerId(id.as_u64()?),
@@ -2186,6 +2303,16 @@ pub(crate) fn preview_document_for_target(
         s.select_layer(id).ok()?;
     }
     s.active_mut()?.channel_view.target = target;
+    if let Some(ids) = round_corner_layers {
+        // The session above selects the active layer alone: select the layers OK sees, so the one run below
+        // refuses (a locked layer among them) or rounds all of them, as OK does. The active layer stays
+        // selected, whatever its kind, or restoring would collapse the selection to it alone.
+        let mut ids: Vec<photocraft_doc::LayerId> = ids.into_iter().map(photocraft_doc::LayerId).collect();
+        if let Some(id) = active.filter(|id| !ids.contains(id)) {
+            ids.push(id);
+        }
+        s.restore_layer_selection(active, &ids, active).ok()?;
+    }
     s.execute(command, p).ok()?;
     let result = &s.active()?.doc;
     // Calculations ran as its New Document result: show that channel's values as grey (#14530).
@@ -2352,6 +2479,8 @@ pub struct FilterPreviewKey {
 mod artboard_from_layers_fields_tests;
 #[cfg(test)]
 mod artboard_from_layers_size_range_tests;
+#[cfg(test)]
+mod color_labels_tests;
 #[cfg(test)]
 #[path = "convert_profile_options_tests.rs"]
 mod convert_profile_options_tests;
