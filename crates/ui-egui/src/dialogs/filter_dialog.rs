@@ -450,6 +450,29 @@ fn remember_run(app: &mut PhotocraftApp, command: &str, passed: &Value) {
     }
 }
 
+/// The decimals a few commands' number fields show instead of their parsed default.
+fn decimals_for(command: &str, mut p: Param) -> Param {
+    // Global Light's Altitude takes whole degrees, as its Angle does (#14980).
+    if command == "layer.layerStyle.globalLight" && p.key == "altitude" {
+        p = p.decimals(0);
+    }
+    // Gaussian Blur takes tenths of a pixel (its command runs 0.1 to 1000), not whole pixels (#21811).
+    if command == "filter.blur.gaussianBlur" && p.key == "radius" {
+        p = p.decimals(GAUSSIAN_BLUR_RADIUS_DECIMALS);
+    }
+    if command == "image.rotation.arbitrary" && p.key == "angle" {
+        p = p.decimals(ARBITRARY_ANGLE_DECIMALS);
+    }
+    if command == "image.adjustments.hdrToning" {
+        p = match p.key.as_str() {
+            "radius" => p.truncated_range_display(0),
+            "strength" => p.truncated_range_display(2),
+            _ => p,
+        };
+    }
+    p
+}
+
 /// The rows of `command`'s dialog for the parameter notation `spec`: the framework's parse of it,
 /// then the app's rows (documents, angle dials, units, the rows only the open document can fill).
 pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<Param> {
@@ -569,24 +592,7 @@ pub(crate) fn params(app: &mut PhotocraftApp, command: &str, spec: &str) -> Vec<
             if document_derived(command, &p.key) || (command == "edit.assignProfile" && p.key == "profile" && assign_profile_measured(app)) {
                 p = p.not_remembered();
             }
-            // Global Light's Altitude takes whole degrees, as its Angle does (#14980).
-            if command == "layer.layerStyle.globalLight" && p.key == "altitude" {
-                p = p.decimals(0);
-            }
-            // Gaussian Blur takes tenths of a pixel (its command runs 0.1 to 1000), not whole pixels (#21811).
-            if command == "filter.blur.gaussianBlur" && p.key == "radius" {
-                p = p.decimals(GAUSSIAN_BLUR_RADIUS_DECIMALS);
-            }
-            if command == "image.rotation.arbitrary" && p.key == "angle" {
-                p = p.decimals(ARBITRARY_ANGLE_DECIMALS);
-            }
-            if command == "image.adjustments.hdrToning" {
-                p = match p.key.as_str() {
-                    "radius" => p.truncated_range_display(0),
-                    "strength" => p.truncated_range_display(2),
-                    _ => p,
-                };
-            }
+            p = decimals_for(command, p);
             if p.key == "seed" && matches!(p.kind, ParamKind::Int { .. }) {
                 p = p.randomize();
             }
